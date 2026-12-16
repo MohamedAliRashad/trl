@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import asyncio
+import base64
 import contextlib
 import dataclasses
 import functools
@@ -26,10 +27,12 @@ import select
 import socket
 import threading
 import time
+import uuid
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import urlsplit
@@ -42,8 +45,16 @@ from accelerate import PartialState
 from accelerate.utils.memory import release_memory
 from datasets import Dataset, DatasetDict, load_dataset
 from packaging.version import Version
+from PIL import Image
 from safetensors import safe_open
-from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText, AutoTokenizer, PreTrainedModel
+from transformers import (
+    AutoConfig,
+    AutoImageProcessor,
+    AutoModelForCausalLM,
+    AutoModelForImageTextToText,
+    AutoTokenizer,
+    PreTrainedModel,
+)
 from transformers.testing_utils import torch_device
 from transformers.utils import is_peft_available
 
@@ -107,6 +118,14 @@ if is_peft_available():
 _GATED_DELTANET_BEFORE_5_15 = pytest.mark.skipif(
     Version(transformers.__version__) < Version("5.15.0"),
     reason="Tree packing of gated DeltaNet layers requires transformers>=5.15.0",
+)
+_QWEN4_EXP_BEFORE_5_26 = pytest.mark.skipif(
+    Version(transformers.__version__) < Version("5.26.0"),
+    reason="Tree packing of Qwen4-Exp requires transformers>=5.26.0",
+)
+_QWEN4_MOE_BEFORE_5_26 = pytest.mark.skipif(
+    Version(transformers.__version__) < Version("5.26.0"),
+    reason="Qwen4-MoE was introduced in transformers-5.26.0",
 )
 
 
@@ -607,6 +626,10 @@ class TransformersVLLMServer:
         config = AutoConfig.from_pretrained(model_id)
         loader = AutoModelForImageTextToText if config.get_text_config() is not config else AutoModelForCausalLM
         self.model = loader.from_pretrained(model_id, dtype=torch.bfloat16).to(torch_device)
+        self.image_processor = (
+            AutoImageProcessor.from_pretrained(model_id) if loader is not AutoModelForCausalLM else None
+        )
+        self.images = {}  # the images of `/v1/chat/completions/render`, by the id its features carry
         self.script = None
         self.lora_config = None
         self.loaded: OrderedDict[str, str] = OrderedDict()
@@ -660,7 +683,37 @@ class TransformersVLLMServer:
             return 405, {"detail": "Method Not Allowed"}
         return 404, {"detail": "Not Found"}
 
+    def render(self, messages: list[dict]) -> dict:
+        urls = [part["image_url"]["url"] for part in messages[0]["content"]]
+        images = [Image.open(BytesIO(base64.b64decode(url.split(",", 1)[1]))) for url in urls]
+        processed = self.image_processor(images=images, return_tensors="pt")
+        image_id = uuid.uuid4().hex
+        self.images[image_id] = processed
+        lengths = processed["image_grid_thw"].prod(-1) // self.image_processor.merge_size**2
+        return {
+            "features": {
+                "mm_hashes": {"image": [image_id]},
+                "mm_placeholders": {"image": [{"offset": 0, "length": length} for length in lengths.tolist()]},
+            }
+        }
+
+    def image_kwargs(self, sequence: torch.Tensor, features: dict | None) -> dict:
+        """The forward kwargs of `sequence`, which starts with the prompt `features` were placed on."""
+        if features is None:
+            return {}
+        is_image = sequence == self.model.config.image_token_id
+        for placeholder in features["mm_placeholders"]["image"]:
+            assert is_image[0, placeholder["offset"] : placeholder["offset"] + placeholder["length"]].all()
+        processed = self.images[features["mm_hashes"]["image"][0]]
+        return {
+            "pixel_values": processed["pixel_values"].to(self.model.device, self.model.dtype),
+            "image_grid_thw": processed["image_grid_thw"].to(self.model.device),
+            "mm_token_type_ids": is_image.long(),
+        }
+
     def post(self, path: str, body: dict) -> tuple[int, object]:
+        if path == "/v1/chat/completions/render":
+            return 200, self.render(body["messages"])
         if path in ("/v1/completions", "/inference/v1/generate"):
             self.generation_requests += 1
         if path == "/v1/completions":
@@ -681,7 +734,9 @@ class TransformersVLLMServer:
                 ]
             }
         if path == "/inference/v1/generate":
-            completion_ids, logprobs, sampling_logprobs = self.generate(body["token_ids"], body["sampling_params"])
+            completion_ids, logprobs, sampling_logprobs = self.generate(
+                body["token_ids"], body["sampling_params"], body.get("features")
+            )
             top = logprobs.topk(body["sampling_params"]["logprobs"])
             return 200, {
                 "choices": [
@@ -749,7 +804,7 @@ class TransformersVLLMServer:
         return 200, f"Success: LoRA adapter '{name}' added successfully."
 
     def generate(
-        self, prompt_ids: list[int], sampling_params: dict
+        self, prompt_ids: list[int], sampling_params: dict, features: dict | None = None
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Sample a completion of `prompt_ids`.
 
@@ -762,7 +817,8 @@ class TransformersVLLMServer:
         if self.script is not None:
             with torch.no_grad():
                 completion_ids = torch.tensor(self.script(prompt_ids[0].tolist()), device=self.model.device)
-                logits = self.model(torch.cat([prompt_ids[0], completion_ids])[None]).logits[
+                sequence = torch.cat([prompt_ids[0], completion_ids])[None]
+                logits = self.model(sequence, **self.image_kwargs(sequence, features)).logits[
                     0, prompt_ids.shape[1] - 1 : -1
                 ]
             temperature = sampling_params["temperature"] if self.logprobs_mode == "processed_logprobs" else 1.0
@@ -778,15 +834,19 @@ class TransformersVLLMServer:
             top_k=sampling_params["top_k"],
             min_p=sampling_params.get("min_p"),
             repetition_penalty=sampling_params["repetition_penalty"],
+            suppress_tokens=[int(token) for token in sampling_params.get("logit_bias", {})] or None,
             output_scores=True,
             return_dict_in_generate=True,
+            **self.image_kwargs(prompt_ids, features),
         )
         completion_ids = output.sequences[0, prompt_ids.shape[1] :]
         logprobs = torch.cat(output.scores).float().log_softmax(-1)
         if self.logprobs_mode == "raw_logprobs":
             # Sampling still uses temperature, but a raw-logprobs server reports the unmodified policy distribution.
             with torch.no_grad():
-                logits = self.model(output.sequences).logits[0, prompt_ids.shape[1] - 1 : -1]
+                logits = self.model(output.sequences, **self.image_kwargs(output.sequences, features)).logits[
+                    0, prompt_ids.shape[1] - 1 : -1
+                ]
             return completion_ids, logits.float().log_softmax(-1), logprobs
         return completion_ids, logprobs, logprobs
 
@@ -3208,8 +3268,8 @@ def _vision_parameter_names(model) -> set[str]:
     reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
 )
 class TestAsyncGRPOTrainerVLM(TrlTestCase):
-    """Text-only training on vision-language checkpoints. The vision tower is loaded (so parameter names match the
-    vLLM server) but frozen, since the dataset carries no images."""
+    """Training on vision-language checkpoints. On a text-only dataset, the vision tower is loaded (so parameter names
+    match the vLLM server) but frozen. On a dataset with images, it is trained with the rest of the model."""
 
     @pytest.mark.parametrize(
         "model_id",
@@ -3220,9 +3280,18 @@ class TestAsyncGRPOTrainerVLM(TrlTestCase):
                 id="qwen3.5-think",
                 marks=_GATED_DELTANET_BEFORE_5_15,
             ),
+            pytest.param(
+                "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration",
+                id="qwen4-exp",
+                marks=_QWEN4_EXP_BEFORE_5_26,
+            ),
+            pytest.param(
+                "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
+                id="qwen4-moe",
+                marks=_QWEN4_MOE_BEFORE_5_26,
+            ),
         ],
     )
-    @pytest.mark.xfail(raises=ValueError, reason="Images are not supported", strict=True)
     def test_train_vlm(self, model_id, make_vllm_server):
         dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
 
@@ -3251,6 +3320,8 @@ class TestAsyncGRPOTrainerVLM(TrlTestCase):
 
         # Check that the params have changed
         for n, param in previous_trainable_params.items():
+            if ".indexer." in n:
+                continue  # Qwen4's indexer only picks which keys to attend to, so the loss gives it no gradient
             new_param = trainer.model.get_parameter(n)
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
@@ -3421,7 +3492,6 @@ class TestAsyncGRPOTrainerVLM(TrlTestCase):
             else:
                 assert torch.equal(param, new_param), f"Base parameter {n} has changed."
 
-    @pytest.mark.xfail(raises=ValueError, reason="Images are not supported", strict=True)
     def test_train_vlm_multi_image(self, make_vllm_server):
         model_id = "trl-internal-testing/tiny-Qwen3VLForConditionalGeneration"
         dataset = load_dataset("trl-internal-testing/zen-multi-image", "conversational_prompt_only", split="train")
@@ -3479,7 +3549,7 @@ class TestAsyncGRPOTrainerVLM(TrlTestCase):
         assert len(trainer._logs["images"]) == 0
 
     @_GATED_DELTANET_BEFORE_5_15
-    @pytest.mark.xfail(raises=ValueError, reason="Images are not supported", strict=True)
+    @pytest.mark.xfail(raises=RuntimeError, reason="Images returned by tools are not supported", strict=True)
     @require_response_parsing
     def test_train_with_tools_multimodal_response(self, make_vllm_server):
         # Test that tools returning images (multimodal responses) work correctly with a VLM.
@@ -3531,7 +3601,6 @@ class TestAsyncGRPOTrainerVLM(TrlTestCase):
             assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
     @_GATED_DELTANET_BEFORE_5_15
-    @pytest.mark.xfail(raises=ValueError, reason="Images are not supported", strict=True)
     @require_response_parsing
     def test_train_with_tools_text_response_multimodal_prompt(self, make_vllm_server):
         # Test that tools returning text (non-multimodal response) work correctly with a VLM prompt having images.
@@ -4215,8 +4284,8 @@ def _rollout_sample(length: int, advantage: float = 0.0, reward: float = 0.0) ->
     }
 
 
-def _tree_row(samples: list[dict]) -> TreeRow:
-    row = TreeRow()
+def _tree_row(samples: list[dict], image_token_id: int | None = None) -> TreeRow:
+    row = TreeRow(image_token_id)
     for sample in samples:
         row.add(sample)
     return row
@@ -4393,6 +4462,29 @@ class TestTreePacking(TrlTestCase):
         _tree_sample([101, 102, 103, 301, 302], n_prompt=3, advantage=-1.0),
         _tree_sample([101, 102, 103, 201, 202, 401], n_prompt=3, advantage=0.5),
     ]
+
+    def test_prompts_with_different_images_are_not_shared(self):
+        # Same tokens, as two same-size images give: only the rollouts of a prompt have the same image
+        ids = [1, 9, 9, 2, 3, 4]
+        grid = np.array([[1, 2, 2]])
+        samples = [
+            {
+                **_tree_sample(ids, n_prompt=4, group_id=group_id),
+                "pixel_values": np.full((4, 3), float(group_id), dtype=np.float32),
+                "image_grid_thw": grid,
+            }
+            for group_id in (0, 0, 1)
+        ]
+
+        def get_rope_index(input_ids, mm_token_type_ids, image_grid_thw):
+            return torch.arange(input_ids.shape[1]).expand(3, 1, -1) + 10, None
+
+        row = _tree_row(samples, image_token_id=9).pack(get_rope_index)
+
+        assert row["input_ids"].tolist() == [1, 9, 9, 2, 3, 4, 1, 9, 9, 2, 3, 4]
+        assert row["image_grid_thw"].tolist() == [[1, 2, 2], [1, 2, 2]]
+        assert row["pixel_values"][:, 0].tolist() == [0.0] * 4 + [1.0] * 4
+        assert row["mrope_position_ids"][:, 0].tolist() == [*range(10, 16)] * 2
 
     def test_shared_prefixes_are_forwarded_once(self):
         row = _tree_row(self.ROWS).pack()
@@ -4578,14 +4670,6 @@ class TestTreePacking(TrlTestCase):
 _LFM2_CONV_BEFORE_5_22 = pytest.mark.skipif(
     Version(transformers.__version__) < Version("5.22.0"),
     reason="Tree packing of LFM2's short convolution layers requires transformers>=5.22.0",
-)
-_QWEN4_EXP_BEFORE_5_26 = pytest.mark.skipif(
-    Version(transformers.__version__) < Version("5.26.0"),
-    reason="Tree packing of Qwen4-Exp requires transformers>=5.26.0",
-)
-_QWEN4_MOE_BEFORE_5_26 = pytest.mark.skipif(
-    Version(transformers.__version__) < Version("5.26.0"),
-    reason="Qwen4-MoE was introduced in transformers-5.26.0",
 )
 
 
@@ -4974,6 +5058,119 @@ class TestTreePackingParity(TrlTestCase):
         assert collator.metrics["batch/packing_ratio"] == [(1056, 378)]
         torch.testing.assert_close(packed_loss, alone_loss, atol=1e-3, rtol=1e-3)
         assert packed_grads.keys() == alone_grads.keys()
+        packed_grads, alone_grads = (
+            torch.cat([g.flatten() for g in run.values()]) for run in (packed_grads, alone_grads)
+        )
+        assert (packed_grads - alone_grads).norm() < 2e-2 * alone_grads.norm()
+
+
+@require_torch_accelerator
+@pytest.mark.usefixtures("stub_weight_transfer")
+@pytest.mark.parametrize(
+    ("model_id", "model_init_kwargs"),
+    [
+        pytest.param("trl-internal-testing/tiny-Qwen3VLForConditionalGeneration", {}, id="qwen3-vl"),
+        pytest.param("trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-Think", {}, id="qwen35-gdn"),
+        pytest.param("trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-3.8", {}, id="qwen38-gdn"),
+        pytest.param("trl-internal-testing/tiny-Qwen3_5MoeForConditionalGeneration-3.6", {}, id="qwen36-moe-gdn"),
+        pytest.param("trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration", {}, id="qwen25-vl"),
+        pytest.param(
+            "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration",
+            # bf16 noise flips the indexer's near-tied block picks on some GPUs, fp32 keeps the check tight
+            {"dtype": torch.float32},
+            id="qwen4-exp",
+            marks=_QWEN4_EXP_BEFORE_5_26,
+        ),
+        pytest.param(
+            "trl-internal-testing/tiny-Qwen4MoeForConditionalGeneration",
+            # bf16 noise flips the indexer's near-tied block picks on some GPUs, fp32 keeps the check tight
+            {"dtype": torch.float32},
+            id="qwen4-moe",
+            marks=_QWEN4_MOE_BEFORE_5_26,
+        ),
+    ],
+)
+class TestTreePackingImageParity(TrlTestCase):
+    """With images, a tree-packed micro-batch must also match forwarding each of its samples on its own."""
+
+    def _samples(self, trainer, model_id):
+        config = trainer.model.config
+        image_processor = AutoImageProcessor.from_pretrained(model_id)
+        samples = []
+        # Two prompts with the same tokens and different images, whose rollouts share a prefix
+        for group_id, color in enumerate(("red", "blue")):
+            processed = image_processor(images=[Image.new("RGB", (64, 48), color)], return_tensors="np")
+            grid = processed["image_grid_thw"]
+            n_image_tokens = int(grid.prod()) // image_processor.merge_size**2
+            prompt = [config.vision_start_token_id, *[config.image_token_id] * n_image_tokens]
+            prompt += [config.vision_end_token_id, *range(1, 9)]
+            for i in range(4):
+                completion = [1000 + j for j in range(8)] + [2000 + 100 * i + j for j in range(8)]
+                sample = _tree_sample(prompt + completion, len(prompt), advantage=i - 1.5, group_id=group_id)
+                sample["old_log_probs"] = np.full(len(sample["input_ids"]), -12.0, dtype=np.float32)
+                sample["pixel_values"] = processed["pixel_values"]
+                sample["image_grid_thw"] = grid
+                samples.append(sample)
+        return samples
+
+    def test_loss_and_grads_match_each_sample_alone(self, model_id, model_init_kwargs):
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
+        trainer = AsyncGRPOTrainer(
+            model=model_id,
+            reward_funcs=str_length_reward,
+            args=AsyncGRPOConfig(
+                output_dir=self.tmp_dir,
+                model_init_kwargs={"dtype": torch.bfloat16, **model_init_kwargs},
+                router_aux_loss_coef=0.0,
+                report_to="none",
+            ),
+            train_dataset=dataset,
+        )
+        trainer.current_gradient_accumulation_steps = 1
+        model = trainer.model.to(torch_device)
+        for name, param in model.named_parameters():
+            if name.endswith(("A_log", "dt_bias")):
+                param.data.fill_(-4.0)
+            # Some tiny models have all-zero weights (Qwen4-Exp's PLE short convolution), which would hide a leak there
+            elif not param.any():
+                torch.nn.init.normal_(param.data, std=0.02, generator=torch.Generator(param.device).manual_seed(0))
+        samples = self._samples(trainer, model_id)
+        image_token_id = model.config.image_token_id
+        collator = DataCollatorForRollout(pad_token_id=0, get_rope_index=trainer._get_rope_index)
+        packed = collator([[_tree_row(samples, image_token_id)]])
+        alone = [collator([[_tree_row([sample], image_token_id)]]) for sample in samples]
+        for batch in alone:
+            batch["global_n_tokens"] = packed["global_n_tokens"]
+        # One image per prompt: the rollouts of a prompt share theirs
+        assert packed["image_grid_thw"].shape[1] == 2
+
+        def run(batches):
+            model.zero_grad()
+            loss = sum(
+                trainer.compute_loss(model, {key: value.to(torch_device) for key, value in batch.items()})
+                for batch in batches
+            )
+            loss.backward()
+            grads = {name: p.grad.float() for name, p in model.named_parameters() if p.grad is not None}
+            return loss.detach().float(), grads
+
+        packed_loss, packed_grads = run([packed])
+        # FlashAttention drops the keys indexed attention selects (Qwen4-Exp, Qwen4-MoE): their reference is sdpa
+        if "indexed_attention" in (getattr(model.config.get_text_config(), "layer_types", None) or []):
+            reference = "sdpa"
+        elif torch.version.hip:
+            reference = "kernels-community/aiter-flash-attn@v2"
+        elif torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10:
+            reference = "kernels-community/flash-attn4"
+        else:
+            reference = "kernels-community/flash-attn3"
+        model.get_decoder().set_attn_implementation(reference)
+        with patch("trl.trainer.async_grpo_trainer.unpad_tree", lambda inputs: {}):
+            alone_loss, alone_grads = run(alone)
+
+        torch.testing.assert_close(packed_loss, alone_loss, atol=1e-3, rtol=1e-3)
+        assert packed_grads.keys() == alone_grads.keys()
+        assert any("visual" in name for name in packed_grads)
         packed_grads, alone_grads = (
             torch.cat([g.flatten() for g in run.values()]) for run in (packed_grads, alone_grads)
         )

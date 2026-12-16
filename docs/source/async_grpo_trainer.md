@@ -69,7 +69,7 @@ Some argument combinations are intentionally restricted in the current [`AsyncGR
 - PEFT adapters targeting `lm_head` are not supported.
 - Models with attention sinks are not supported. The only non-attention layers supported are the gated DeltaNet layers of hybrid models (Qwen3.5, Qwen3.6, Qwen3-Next, ...) and the Mamba2 layers of Nemotron-H hybrids (Nemotron 3), which need `transformers>=5.15.0`, and the short convolutions of LFM2, which need `transformers>=5.22.0`.
 - Models with a head dim above 256 in any attention layer, such as Gemma 4, are not supported: the FlashAttention kernels used for training stop at 256.
-- Images are not supported, see [Training vision language models](#training-vision-language-models).
+- Images are supported for the Qwen vision-language models only, see [Training vision language models](#training-vision-language-models). Videos and images returned by tools are not supported.
 
 Training loads its attention kernel from the Hub through the [`kernels`](https://github.com/huggingface/kernels) library: [`kernels-community/aiter-flash-attn`](https://huggingface.co/kernels-community/aiter-flash-attn) on AMD GPUs (ROCm), [`kernels-community/flash-attn4`](https://huggingface.co/kernels-community/flash-attn4) on NVIDIA Blackwell GPUs and [`kernels-community/flash-attn3`](https://huggingface.co/kernels-community/flash-attn3) on other NVIDIA GPUs. Models that cap their attention logits (`attn_logit_softcapping`), such as Gemma 2, are not supported on AMD GPUs or on NVIDIA Blackwell GPUs.
 
@@ -995,12 +995,38 @@ To train agents that run inside their own harness, such as coding agents in Harb
 
 ## Training vision language models
 
-Vision-language models (Qwen3.5, Qwen3.6, Qwen3-VL, ...) can be trained on **text-only** datasets. Pass the model id as usual; nothing else changes.
+Vision-language models can be trained on text-only datasets or on datasets with images.
 
-**The vision tower is frozen.** A text-only dataset never produces image tokens, so the tower is never exercised by the forward pass. Everything outside the text model (vision tower, multimodal projector) has `requires_grad=False`: it gets no gradients and no optimizer state, but weight sync still sends it with the other weights. The tower is still loaded, so it costs GPU memory for its weights.
+**Text-only datasets** work with any vision-language model (Qwen3.5, Qwen3.6, Qwen3-VL, ...). Pass the model id as usual; nothing else changes. A text-only dataset never produces image tokens, so the vision tower is never exercised by the forward pass. Everything outside the text model (vision tower, multimodal projector) has `requires_grad=False`: it gets no gradients and no optimizer state, but weight sync still sends it with the other weights. The tower is still loaded, so it costs GPU memory for its weights.
 
-> [!WARNING]
-> **Images are not supported yet.** Prompts containing images are not passed to the vLLM server or to the training forward pass. Multimodal training also needs the padding-free packing path to build 3D M-RoPE positions from the image grid, which is not implemented here.
+**Datasets with images** work with Qwen2.5-VL, Qwen3-VL, Qwen3.5, Qwen3.6 and Qwen4, for which the trainer builds the 3D M-RoPE positions of packed rows, and need `transformers>=5.3.0` (`transformers>=5.26.0` for Qwen4). As with [`GRPOTrainer`], the dataset has a conversational `prompt` and an `image` or `images` column, and the images go into the first user message. The column is also passed to the reward functions, so a reward can compare a completion with its image. The whole model is trained, vision tower included, and weight sync sends it to the server.
+
+```python
+from datasets import load_dataset
+from trl import AsyncGRPOConfig, AsyncGRPOTrainer
+from trl.rewards import get_soft_overlong_punishment
+
+dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_only", split="train")
+
+trainer = AsyncGRPOTrainer(
+    model="Qwen/Qwen3.5-2B",
+    args=AsyncGRPOConfig(chat_template_kwargs={"enable_thinking": False}),
+    reward_funcs=get_soft_overlong_punishment(max_completion_len=256),
+    train_dataset=dataset,
+)
+trainer.train()
+```
+
+The server takes each image through `/v1/chat/completions/render` and generates from token ids with `/inference/v1/generate`, so it must be started with `--enable-scale-out` (vLLM 0.30 or later), and with a `--max-model-len` that leaves room for the image tokens:
+
+```bash
+CUDA_VISIBLE_DEVICES=0 VLLM_SERVER_DEV_MODE=1 VLLM_V1_OUTPUT_PROC_CHUNK_SIZE=1 vllm serve Qwen/Qwen3.5-2B --gpu-memory-utilization 0.9 \
+    --weight-transfer-config '{"backend": "nccl"}' \
+    --logprobs-mode processed_logprobs \
+    --api-server-count 8 \
+    --max-model-len 8192 \
+    --enable-scale-out
+```
 
 ## AsyncGRPOTrainer
 

@@ -68,6 +68,7 @@ from torch.distributed.tensor.experimental import implicit_replication
 from torch.utils.data import DataLoader
 from transformers import (
     AttentionInterface,
+    AutoImageProcessor,
     AutoTokenizer,
     PreTrainedModel,
     PreTrainedTokenizerBase,
@@ -88,8 +89,9 @@ from ..chat_template_utils import (
     parse_response,
     supports_tool_calling,
 )
-from ..data_utils import is_conversational
+from ..data_utils import is_conversational, prepare_multimodal_messages
 from ..generation.async_vllm_client import AsyncVLLMClient
+from ..generation.vllm_client import to_openai_messages
 from ..generation.weight_transfer import WeightTransferClient
 from ..import_utils import is_aiohttp_available, is_jmespath_available
 from ..kernels.tree_indexed_attention import TreePaths
@@ -110,6 +112,7 @@ from .utils import (
     pad,
     print_prompt_completions_sample,
     redact_secrets,
+    strip_images_from_messages,
 )
 
 
@@ -160,18 +163,34 @@ class TreeRow:
                   └── 30 ──┬── 60  70         chain_depths  = [0, 2, 3]    depth of its first token
                            └── 60  80
     ```
+
+    Every image of a prompt expands to a run of the same image token, so two prompts with different images can have
+    identical token ids. With `image_token_id`, image tokens are keyed on the sample's `group_id` instead: the rollouts
+    of a prompt share its images, and other prompts fork before their first image.
+
+    Args:
+        image_token_id (`int`, *optional*):
+            Token id of the image placeholder, when the samples can hold images.
     """
 
-    def __init__(self):
+    def __init__(self, image_token_id: int | None = None):
+        self.image_token_id = image_token_id
         self.samples: list[dict[str, Any]] = []
         self.sample_ends: list[int] = []  # sample -> node of its last token
-        self.tokens = np.zeros(0, dtype=np.int64)  # node -> its token
+        self.tokens = np.zeros(0, dtype=np.int64)  # node -> its token, an image token keyed as in `_keys`
         self.chain_offsets: list[int] = [0]  # chain c holds the nodes chain_offsets[c] to chain_offsets[c + 1] - 1
         self.chain_parents: list[int] = []  # chain -> node it hangs off, -1 for a root
         self.chain_depths: list[int] = []  # chain -> depth of its first node
         self.groups: set[Any] = set()
         self.trained = 0
         self.load = 0
+
+    def _keys(self, sample: dict[str, Any]) -> np.ndarray:
+        """The ids the trie compares for `sample`: its tokens, with its image tokens keyed on its `group_id`."""
+        input_ids = sample["input_ids"]
+        if self.image_token_id is None or sample["image_grid_thw"] is None:
+            return input_ids
+        return np.where(input_ids == self.image_token_id, -1 - sample["group_id"], input_ids)  # ids are never negative
 
     def _walk(self, input_ids: np.ndarray) -> tuple[int, int]:
         """
@@ -211,16 +230,16 @@ class TreeRow:
 
     def fits(self, sample: dict[str, Any], budget: int) -> bool:
         """Whether the row stays within `budget` unique tokens and `budget` trained tokens with `sample` added."""
-        novel = len(sample["input_ids"]) - self._walk(sample["input_ids"])[0]
+        novel = len(sample["input_ids"]) - self._walk(self._keys(sample))[0]
         return len(self.tokens) + novel <= budget and self.trained + int(sample["completion_mask"].sum()) <= budget
 
     def cost(self, sample: dict[str, Any]) -> int:
         """Load `add(sample)` would add to the row: `depth + 1` for each of its tokens not already in the trie."""
-        n, shared = len(sample["input_ids"]), self._walk(sample["input_ids"])[0]
+        n, shared = len(sample["input_ids"]), self._walk(self._keys(sample))[0]
         return (n * (n + 1) - shared * (shared + 1)) // 2  # sum of depth + 1 over depths shared..n - 1
 
     def add(self, sample: dict[str, Any]) -> None:
-        input_ids = sample["input_ids"]
+        input_ids = self._keys(sample)
         self.load += self.cost(sample)
         shared, node = self._walk(input_ids)
         if shared < len(input_ids):  # a copy of a sample already in the row adds no chain
@@ -234,13 +253,52 @@ class TreeRow:
         self.groups.add(sample["group_id"])
         self.trained += int(sample["completion_mask"].sum())
 
-    def pack(self) -> dict[str, torch.Tensor]:
+    def _pack_images(
+        self, packed: np.ndarray, position_ids: np.ndarray, get_rope_index: Callable
+    ) -> dict[str, torch.Tensor]:
+        """
+        M-RoPE positions of the packed tokens and the pixels of the packed images, in the order of their image tokens.
+
+        A node's path fixes its prefix, images included, so the samples sharing a node agree on its position and any
+        one of them can give it.
+        """
+        mrope_position_ids = torch.tensor(position_ids).unsqueeze(-1).repeat(1, 3)
+        images = {}
+        for sample, end in zip(self.samples, self.sample_ends, strict=True):
+            if sample["image_grid_thw"] is None:
+                continue
+            positions = packed[self._nodes(end)]
+            input_ids = torch.from_numpy(sample["input_ids"])
+            image_grid_thw = torch.from_numpy(sample["image_grid_thw"])
+            is_image = input_ids == self.image_token_id
+            sample_positions, _ = get_rope_index(
+                input_ids[None], mm_token_type_ids=is_image[None].long(), image_grid_thw=image_grid_thw
+            )
+            mrope_position_ids[positions] = sample_positions[:, 0].T
+            starts = (is_image & ~torch.cat([torch.tensor([False]), is_image[:-1]])).nonzero().flatten().tolist()
+            pixels = torch.from_numpy(sample["pixel_values"]).split(image_grid_thw.prod(-1).tolist())
+            for start, image_pixels, thw in zip(starts, pixels, image_grid_thw, strict=True):
+                images[int(positions[start])] = (image_pixels, thw)
+        images = [images[start] for start in sorted(images)]
+        return {
+            "mrope_position_ids": mrope_position_ids,
+            "pixel_values": torch.cat([pixels for pixels, _ in images]) if images else torch.zeros((0, 0)),
+            "image_grid_thw": (
+                torch.stack([thw for _, thw in images]) if images else torch.zeros((0, 3), dtype=torch.long)
+            ),
+        }
+
+    def pack(self, get_rope_index: Callable | None = None) -> dict[str, torch.Tensor]:
         """
         Lay the trie out in DFS pre-order, and select the loss terms taken over it.
 
         Unary chains collapse into contiguous segments. A segment ends at a branch or at a sample end, so every sample
         is exactly the concatenation of whole segments along one root-to-node path. A trained token is scored off its
         predecessor's hidden state, so each loss term points at the packed position of that predecessor's node.
+
+        Args:
+            get_rope_index (`Callable`, *optional*):
+                The model's `get_rope_index`, when the row was built with `image_token_id`.
 
         Returns:
             `dict[str, torch.Tensor]`, of `N` forwarded tokens, `S` segments and `M` trained tokens:
@@ -264,6 +322,9 @@ class TreeRow:
                   sample that shares it, so there are more loss terms than labelled positions.
                 - `old_log_probs` (`M`), `advantages` (`M`): generator log-probability and advantage of each target.
                 - `segment_id` (`M`): index of the sample each target came from.
+                - `mrope_position_ids` (`N`, `3`), `pixel_values` (`P`, `D`), `image_grid_thw` (`I`, `3`): the
+                  temporal, height and width position of each token, then the patches and grid of the `I` packed
+                  images. Only with `image_token_id`.
         """
         # Chains are laid out depth-first, each one whole. A chain is cut into segments after each node other chains
         # hang off; those chains follow the whole chain, the ones hanging off its last segments first:
@@ -275,6 +336,9 @@ class TreeRow:
         children = defaultdict(list)  # node -> the chains hanging off it, in the order they were added
         for c, parent in enumerate(self.chain_parents):
             children[parent].append(c)
+        tokens = self.tokens
+        if self.image_token_id is not None:
+            tokens = np.where(tokens < 0, self.image_token_id, tokens)
         is_branch = np.zeros(len(self.tokens), dtype=bool)
         is_branch[[node for node in children if node != -1]] = True
         packed = np.empty(len(self.tokens), dtype=np.int64)  # node -> its packed position
@@ -285,7 +349,7 @@ class TreeRow:
             c, parent = stack.pop()
             start, end, depth = self.chain_offsets[c], self.chain_offsets[c + 1], self.chain_depths[c]
             packed[start:end] = np.arange(offsets[-1], offsets[-1] + end - start)
-            input_ids.append(self.tokens[start:end])
+            input_ids.append(tokens[start:end])
             position_ids.append(np.arange(depth, depth + end - start))
             for last in [*(start + np.flatnonzero(is_branch[start : end - 1])).tolist(), end - 1]:
                 segment = len(paths)
@@ -329,7 +393,13 @@ class TreeRow:
                 owner[sampled].tolist(), owner_token[sampled].tolist(), counts[sampled].tolist(), strict=True
             )
         )
+        images = (
+            {}
+            if self.image_token_id is None
+            else self._pack_images(packed, np.concatenate(position_ids), get_rope_index)
+        )
         return {
+            **images,
             "input_ids": torch.tensor(np.concatenate(input_ids)),
             "position_ids": torch.tensor(np.concatenate(position_ids)),
             "shift_labels": torch.tensor(shift_labels),
@@ -381,6 +451,9 @@ def unpad_tree(inputs: dict[str, torch.Tensor]) -> dict[str, Any]:
 
 
 TREE_ATTENTION = "tree_fa3"
+
+# Models that take images in training: `get_rope_index` gives the positions of their packed image tokens
+_IMAGE_MODEL_TYPES = ("qwen2_5_vl", "qwen3_vl", "qwen3_5", "qwen3_5_moe", "qwen4_exp", "qwen4_moe")
 
 
 @cache
@@ -558,6 +631,43 @@ RolloutId: TypeAlias = str
 def _by_token_id(top_logprobs: list[dict[str, float]]) -> list[dict[int, float]]:
     """Key each token's top log-probs by token id, which vLLM spells `token_id:<id>` when asked for ids."""
     return [{int(token.removeprefix("token_id:")): logprob for token, logprob in top.items()} for top in top_logprobs]
+
+
+def _expand_image_tokens(prompt_ids: list[int], image_token_id: int, image_lengths: list[int]) -> list[int]:
+    """Repeat the single image token the chat template renders per image to the length of that image."""
+    lengths = iter(image_lengths)
+    expanded = []
+    for token in prompt_ids:
+        expanded.extend([token] * next(lengths) if token == image_token_id else [token])
+    return expanded
+
+
+def _place_image_features(features: dict, prompt_ids: list[int], image_token_id: int) -> dict:
+    """Point the image features at the image tokens of `prompt_ids`.
+
+    The server reports where the images sit in the throwaway conversation it processed them in, which says nothing
+    about the prompt being trained on, so their positions are recomputed from the runs of image tokens in the trainer's
+    own token IDs.
+    """
+    placeholders = []
+    offset = 0
+    while offset < len(prompt_ids):
+        if prompt_ids[offset] == image_token_id:
+            length = 0
+            while offset + length < len(prompt_ids) and prompt_ids[offset + length] == image_token_id:
+                length += 1
+            placeholders.append({"offset": offset, "length": length})
+            offset += length
+        else:
+            offset += 1
+
+    expected = len(features["mm_placeholders"]["image"])
+    if len(placeholders) != expected:
+        raise ValueError(
+            f"Found {len(placeholders)} runs of image tokens in the prompt but {expected} images were processed. "
+            "The prompt must contain one run of image tokens per image."
+        )
+    return {**features, "mm_placeholders": {**features["mm_placeholders"], "image": placeholders}}
 
 
 def _generate_top_logprobs(content: list[dict]) -> list[dict[int, float]]:
@@ -781,6 +891,9 @@ class RolloutGroup:
         rewards (`np.ndarray`, *optional*):
             Total reward of each rollout, summed over every reward source, NaN when no source scored it. Set before
             [`~trainer.async_grpo_trainer.AsyncRolloutLoop.compute_advantages`] is called.
+        images (`dict[str, Any]`, *optional*):
+            The processed images of the prompt, if it has any: `pixel_values` and `image_grid_thw` for the training
+            forward, and `features` for the vLLM server.
     """
 
     prompts: list[Messages]
@@ -797,6 +910,7 @@ class RolloutGroup:
     rollout_rewards: list[float | None]
     queued_at: float = 0.0
     rewards: np.ndarray | None = None
+    images: dict[str, Any] | None = None
 
 
 @dataclass(slots=True)
@@ -815,6 +929,8 @@ class RolloutSample:
     group_id: int
     metrics: dict[str, float]
     enqueued_at: float | None = None
+    pixel_values: np.ndarray | None = None
+    image_grid_thw: np.ndarray | None = None
 
 
 # Env vars the child must drop so accelerate's `PartialState()` initialises in
@@ -952,11 +1068,16 @@ class AsyncRolloutLoop:
         dataset_start_index: int = 0,
         consumed_groups: list[int] | None = None,
         max_dropped_groups: int | None = None,
+        image_processor: Any = None,
+        image_token_id: int | None = None,
     ):
         self.config = config
         self._max_dropped_groups = max_dropped_groups
         self._dropped_in_a_row = 0
         self.model_name = model_name
+        self.image_processor = image_processor
+        self.image_token_id = image_token_id
+        self._group_images: dict[int, asyncio.Task] = {}  # group -> its images, processed once for its rollouts
         self.lora_name = lora_name
         self.dataset = dataset
         self._epoch, self._row_index = 0, 0
@@ -1171,6 +1292,23 @@ class AsyncRolloutLoop:
                 "`--enable-scale-out` from vLLM 0.30)."
             )
 
+    async def _process_images(self, images: list) -> dict[str, Any]:
+        """Process the images of a prompt, for the training forward and on the vLLM server."""
+
+        def prepare():
+            processed = self.image_processor(images=images, return_tensors="pt")
+            content = [{"type": "image", "image": image} for image in images]
+            return processed, to_openai_messages([{"role": "user", "content": content}])
+
+        processed, messages = await asyncio.get_running_loop().run_in_executor(self._tool_pool, prepare)
+        payload = {"model": self.model_name, "messages": messages, "max_tokens": 1}
+        rendered = await self._post("/v1/chat/completions/render", payload, self.config.vllm_server_timeout)
+        return {
+            "pixel_values": processed["pixel_values"].numpy(),
+            "image_grid_thw": processed["image_grid_thw"].numpy(),
+            "features": rendered["features"],
+        }
+
     async def setup(self) -> None:
         """
         Create the resources the other hooks need, such as an HTTP client. Runs on the loop's event loop before the
@@ -1364,6 +1502,17 @@ class AsyncRolloutLoop:
                         if isinstance(observation, str) and isinstance(content, list):
                             observation = [{"type": "text", "text": observation}]
                         prompt = prompt[:-1] + [{**last, "content": content + observation}]
+                    images = []
+                    if self.image_processor is not None:
+                        # As GRPOTrainer: the images of the `images` or `image` column go into the first user message
+                        column = row.get("images") or ([row["image"]] if row.get("image") is not None else [])
+                        prompt = prepare_multimodal_messages(prompt, images=column)
+                        images = [
+                            part["image"]
+                            for message in prompt
+                            for part in message.get("content") or []
+                            if part["type"] == "image"
+                        ]
 
                     # This rollout's tools: the standalone tools plus the methods of its own environment instance.
                     methods = []
@@ -1396,6 +1545,8 @@ class AsyncRolloutLoop:
                             rollout_rewards=[],
                         )
                         pending_completed[group_id] = 0
+                        if images:
+                            self._group_images[group_id] = asyncio.create_task(self._process_images(images))
 
                     task = asyncio.create_task(self.generate_one(prompt, tools, group_id=group_id))
                     rollout_tasks[task] = (group_id, name, environment, prompt, time.monotonic())
@@ -1474,6 +1625,8 @@ class AsyncRolloutLoop:
                     pending_completed[group_id] += 1
 
                     if pending_completed[group_id] == self.config.num_generations:
+                        if group_id in self._group_images:
+                            group.images = await self._group_images.pop(group_id)
                         group.queued_at = time.monotonic()
                         t_blocked = None
                         while True:
@@ -1492,10 +1645,11 @@ class AsyncRolloutLoop:
                         del pending_groups[group_id]
                         del pending_completed[group_id]
         finally:
-            for task in rollout_tasks:
+            tasks = [*rollout_tasks, *self._group_images.values()]
+            for task in tasks:
                 task.cancel()
-            if rollout_tasks:
-                await asyncio.gather(*rollout_tasks, return_exceptions=True)
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
             try:
                 self._groups_to_score.put_nowait(None)
             except asyncio.QueueFull:
@@ -1745,6 +1899,7 @@ class AsyncRolloutLoop:
         iteration_num = 0
         loop_exhausted = False
         max_iterations = self.config.max_tool_calling_iterations
+        images = await self._group_images[group_id] if group_id in self._group_images else None
         while True:
             prompt_ids = self.tokenizer.apply_chat_template(  # re-tokenize the WHOLE conversation
                 messages,
@@ -1754,7 +1909,13 @@ class AsyncRolloutLoop:
                 chat_template=self.chat_template,
                 **self.chat_template_kwargs,
             )
-            turn = await self.generate_one_turn(prompt_ids)
+            if images is None:
+                turn = await self.generate_one_turn(prompt_ids)
+            else:
+                image_lengths = images["image_grid_thw"].prod(-1) // self.image_processor.merge_size**2
+                prompt_ids = _expand_image_tokens(prompt_ids, self.image_token_id, image_lengths.tolist())
+                features = _place_image_features(images["features"], prompt_ids, self.image_token_id)
+                turn = await self.generate_one_turn(prompt_ids, features=features)
             # Decode the turn. It's important to use `parse_response` when possible, because it handles tool calls.
             if (
                 getattr(self.tokenizer, "response_template", None) is not None  # new-style
@@ -1821,6 +1982,10 @@ class AsyncRolloutLoop:
                 n_failures += 1
                 self._counters[f"tools/{name}/failure_count"] += 1
                 result = {"error": str(error)}
+            if isinstance(result, list) and any(
+                isinstance(part, dict) and part.get("type") == "image" for part in result
+            ):
+                raise ValueError(f"Tool {name} returned an image, which `AsyncGRPOTrainer` does not support.")
             elapsed = time.monotonic() - t0
             self._rates["tools/latency_s"][0] += elapsed
             self._rates["tools/latency_s"][1] += 1
@@ -1831,7 +1996,7 @@ class AsyncRolloutLoop:
         self._rates["tools/parallel_calls_mean"][1] += 1
         return tool_messages, n_calls, n_failures
 
-    async def generate_one_turn(self, prompt_ids: list[int]) -> TurnRecord:
+    async def generate_one_turn(self, prompt_ids: list[int], features: dict[str, Any] | None = None) -> TurnRecord:
         """
         Sample one reply from the vLLM server, with the config's sampling settings (`temperature`, `top_p`, `top_k`,
         `min_p`, `repetition_penalty` and `max_completion_length`).
@@ -1839,6 +2004,8 @@ class AsyncRolloutLoop:
         Args:
             prompt_ids (`list[int]`):
                 Token ids of the full prompt.
+            features (`dict[str, Any]`, *optional*):
+                The images of the prompt as processed by the vLLM server, placed on its image tokens.
 
         Returns:
             [`TurnRecord`]: The prompt and the sampled tokens with their log-probabilities. With `top_k` or `top_p`, it
@@ -1864,7 +2031,10 @@ class AsyncRolloutLoop:
         }
         if self.config.min_p is not None:
             sampling_params["min_p"] = self.config.min_p
-        if not self.sampling_replay:
+        if features is not None:
+            # A sampled image token would mismatch the image features; -100 is the lowest bias vLLM accepts
+            sampling_params["logit_bias"] = {self.image_token_id: -100}
+        if not self.sampling_replay and features is None:
             payload = {
                 "model": self._request_model,
                 "prompt": prompt_ids,
@@ -1889,6 +2059,7 @@ class AsyncRolloutLoop:
         payload = {
             "model": self._request_model,
             "token_ids": prompt_ids,
+            "features": features,
             "sampling_params": sampling_params,
             "cache_salt": f"v{self.model_version}",
         }
@@ -1905,7 +2076,7 @@ class AsyncRolloutLoop:
             prompt_ids,
             choice["token_ids"],
             logprobs,
-            output_sampling_mask=choice["sampling_mask"],
+            output_sampling_mask=choice["sampling_mask"] if self.sampling_replay else None,
             output_sampler_logprobs=sampler_logprobs,
         )
 
@@ -2070,7 +2241,7 @@ class AsyncRolloutLoop:
                 ).reshape(shape)
                 samples.append(
                     RolloutSample(
-                        prompt=prompt,
+                        prompt=strip_images_from_messages(prompt),
                         completion=completion,
                         input_ids=np.asarray(seq.input_ids, dtype=np.int64),
                         completion_mask=np.asarray(seq.completion_mask, dtype=np.int64),
@@ -2083,6 +2254,8 @@ class AsyncRolloutLoop:
                         model_version=group.model_version,
                         group_id=group.group_id,
                         metrics=dict(metrics),  # own copy per row
+                        pixel_values=None if group.images is None else group.images["pixel_values"],
+                        image_grid_thw=None if group.images is None else group.images["image_grid_thw"],
                     )
                 )
         return samples
@@ -2536,6 +2709,8 @@ class RolloutQueueDataset(torch.utils.data.IterableDataset):
                 "advantage": sample.advantage,
                 "group_id": sample.group_id,
                 "metrics": sample.metrics,  # per-sample rewards; aggregated by the collator, never sent to the model
+                "pixel_values": sample.pixel_values,
+                "image_grid_thw": sample.image_grid_thw,
             }
 
 
@@ -2569,16 +2744,26 @@ class TokenBudgetBatcher(torch.utils.data.IterableDataset):
             Maximum tokens forwarded in a single row (one rank's forward).
         metrics (`dict`):
             The trainer's metric sink, appended to when a sample is dropped for exceeding the budget.
+        image_token_id (`int`, *optional*):
+            Token id of the image placeholder, when the samples can hold images.
     """
 
-    def __init__(self, dataset: "RolloutQueueDataset", num_processes: int, token_budget: int, metrics: dict):
+    def __init__(
+        self,
+        dataset: "RolloutQueueDataset",
+        num_processes: int,
+        token_budget: int,
+        metrics: dict,
+        image_token_id: int | None = None,
+    ):
+        self.image_token_id = image_token_id
         self.dataset = dataset
         self.num_processes = num_processes
         self.token_budget = token_budget
         self.metrics = metrics  # the trainer's sink, for the drop counter below
 
     def __iter__(self):
-        rows = [TreeRow() for _ in range(self.num_processes)]
+        rows = [TreeRow(self.image_token_id) for _ in range(self.num_processes)]
         for sample in self.dataset:
             n = len(sample["input_ids"])
             if n > self.token_budget:
@@ -2597,7 +2782,7 @@ class TokenBudgetBatcher(torch.utils.data.IterableDataset):
                     break
                 # No more place in rows
                 yield rows
-                rows = [TreeRow() for _ in range(self.num_processes)]
+                rows = [TreeRow(self.image_token_id) for _ in range(self.num_processes)]
 
     def _place(self, rows: list[TreeRow], sample: dict[str, Any]) -> TreeRow | None:
         """Pick the row `sample` belongs in, or `None` when the micro-batch has to close first.
@@ -2657,6 +2842,8 @@ class DataCollatorForRollout(DataCollatorMixin):
             The trainer's metric sink, appended to with this micro-batch's sample and packing metrics.
         token_budget (`int`, *optional*, defaults to `0`):
             Per-row token cap of the planner, or `0` when batching by fixed sample count.
+        get_rope_index (`Callable`, *optional*):
+            The model's `get_rope_index`, when the samples can hold images.
     """
 
     pad_token_id: int
@@ -2665,13 +2852,14 @@ class DataCollatorForRollout(DataCollatorMixin):
     # The trainer's metric sink, shared by reference.
     metrics: dict[str, list] = field(default_factory=lambda: defaultdict(list))
     token_budget: int = 0
+    get_rope_index: Callable | None = None
 
     def torch_call(self, examples: list[Any]) -> dict[str, Any]:
         # The dataloader uses batch_size=1 over a planner that pre-partitions each micro-batch into `num_processes`
         # rows, so `examples` is a length-1 list holding that single micro-batch (one row per rank).
         (rows,) = examples
 
-        packed = [row.pack() for row in rows]
+        packed = [row.pack(self.get_rope_index) for row in rows]
         padding = {
             "input_ids": self.pad_token_id,
             "shift_labels": -100,
@@ -3059,9 +3247,9 @@ class AsyncGRPOTrainer(_BaseTrainer):
               path to a *directory* containing model weights saved using
               [`~transformers.PreTrainedModel.save_pretrained`], e.g., `'./my_model_directory/'`. The model is loaded
               with the architecture declared in its config: [`~transformers.AutoModelForImageTextToText`] for a
-              vision-language checkpoint (whose vision tower is loaded but frozen, see [Training Vision Language
-              Models](async_grpo_trainer#training-vision-language-models)), [`~transformers.AutoModelForCausalLM`]
-              otherwise.
+              vision-language checkpoint (whose vision tower is frozen unless the dataset has images, see [Training
+              Vision Language Models](async_grpo_trainer#training-vision-language-models)),
+              [`~transformers.AutoModelForCausalLM`] otherwise.
             - A [`~transformers.PreTrainedModel`] object. Its attention implementation is switched to the trainer's
               tree attention backend for packed training.
 
@@ -3090,9 +3278,9 @@ class AsyncGRPOTrainer(_BaseTrainer):
             Configuration for this trainer. If `None`, a default configuration is used.
         train_dataset ([`~datasets.Dataset`] or [`~datasets.IterableDataset`], *optional*):
             Dataset to use for training. It must include a column `"prompt"`. Any additional columns in the dataset are
-            passed to the reward functions as keyword arguments. The samples must be in
-            [conversational](dataset_formats#conversational) format: each sample contains structured messages (e.g.,
-            role and content).
+            passed to the reward functions as keyword arguments, and an `"image"` or `"images"` column holds the images
+            of the prompt. The samples must be in [conversational](dataset_formats#conversational) format: each sample
+            contains structured messages (e.g., role and content).
 
             May be omitted only when an `environment_factory` is provided and the environment owns (or procedurally
             generates) the data, returning the prompt from its `reset()` method. In that case, `max_steps` must be set
@@ -3329,6 +3517,29 @@ class AsyncGRPOTrainer(_BaseTrainer):
         self.aux_loss_enabled = hasattr(text_config, "output_router_logits") and self.router_aux_loss_coef != 0.0
 
         self._is_vlm = text_config is not model.config
+        dataset_sample = next(iter(train_dataset)) if isinstance(train_dataset, (Dataset, IterableDataset)) else {}
+        self._image_token_id = None
+        self._get_rope_index = None
+        image_processor = None
+        if "image" in dataset_sample or "images" in dataset_sample:
+            if model.config.model_type not in _IMAGE_MODEL_TYPES:
+                raise ValueError(
+                    "The dataset appears to be vision-related (contains `'image'` or `'images'` keys), but "
+                    f"`AsyncGRPOTrainer` trains on images only with {', '.join(_IMAGE_MODEL_TYPES)} models, whose "
+                    f"positions it can build for packed rows, not `{model.config.model_type!r}`. Please remove the "
+                    "images from your dataset."
+                )
+            base_model = model.get_base_model() if is_peft_model(model) else model
+            # Tree attention routes the packed text tokens. The vision tower sees plain patches.
+            base_model.set_attn_implementation({"vision_config": "sdpa"})
+            self._image_token_id = model.config.image_token_id
+            self._get_rope_index = base_model.model.get_rope_index
+            image_processor = AutoImageProcessor.from_pretrained(
+                get_config_model_id(model.config), revision=model_revision, trust_remote_code=args.trust_remote_code
+            )
+            # Rows without images leave the vision tower without gradients, as in GRPOTrainer
+            if args.ddp_find_unused_parameters is None:
+                args.ddp_find_unused_parameters = True
 
         add_fused_lm_head(
             model.get_base_model() if is_peft_model(model) else model,
@@ -3389,11 +3600,11 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 "`target_modules`."
             )
 
-        # Train the text model only: freeze everything else (the vision tower, the projector). The text model and the
-        # output head are left as they are, so with an adapter, only the adapter trains. The text model is located
-        # through the text config, since module names differ across architectures (`model.language_model` for Qwen-VL
-        # and Gemma 3, `model.text_model` for SmolVLM).
-        if self._is_vlm:
+        # Without images, train the text model only: freeze everything else (the vision tower, the projector). The text
+        # model and the output head are left as they are, so with an adapter, only the adapter trains. The text model is
+        # located through the text config, since module names differ across architectures (`model.language_model` for
+        # Qwen-VL and Gemma 3, `model.text_model` for SmolVLM).
+        if self._is_vlm and self._image_token_id is None:
             text_model = next(
                 module
                 for module in model.modules()
@@ -3511,15 +3722,6 @@ class AsyncGRPOTrainer(_BaseTrainer):
         if processing_class.eos_token_id not in eos_token_ids:
             eos_token_ids = [processing_class.eos_token_id, *eos_token_ids]
         self.eos_token_ids = eos_token_ids
-
-        # Vision dataset detection
-        dataset_sample = next(iter(train_dataset))
-        if "image" in dataset_sample or "images" in dataset_sample:
-            raise ValueError(
-                "The dataset appears to be vision-related (contains `'image'` or `'images'` keys), but "
-                "`AsyncGRPOTrainer` trains on text only, vision-language models included. Please remove the images "
-                "from your dataset."
-            )
 
         # Initialize the Trainer
         super().__init__(
@@ -3679,6 +3881,8 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 tools=tools,
                 environment_factory=environment_factory,
                 max_dropped_groups=self._num_prompts,
+                image_processor=image_processor,
+                image_token_id=self._image_token_id,
                 **self._rollout_loop_kwargs,
             )
             self.rollout_queue = self.rollout_worker.rollout_buffer
@@ -3737,7 +3941,9 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 * self.args.token_budget
             )
             self.rollout_worker.token_allowance.value = self._rollout_dataset.lookahead_tokens
-            dataset = TokenBudgetBatcher(dataset, num_processes, self.args.token_budget, self._metrics["train"])
+            dataset = TokenBudgetBatcher(
+                dataset, num_processes, self.args.token_budget, self._metrics["train"], self._image_token_id
+            )
         else:
             dataset = _EmptyIterableDataset()
 
@@ -3755,6 +3961,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
                     # `or 0` because only rank 0 fills an unset budget from the vLLM server above; the other ranks
                     # construct the collator (and never use it) while `token_budget` is still `None`.
                     token_budget=self.args.token_budget or 0,
+                    get_rope_index=self._get_rope_index,
                 ),
                 num_workers=0,
             )
@@ -3791,6 +3998,19 @@ class AsyncGRPOTrainer(_BaseTrainer):
             sampling_mask[row, col] = candidates
             sampling_mask = sampling_mask.unsqueeze(0)
         sampler_ids = inputs["sampler_ids"][mask_bool].unsqueeze(0) if self.args.score_centering else None
+        image_kwargs = {}
+        if self._image_token_id is not None:
+            # The text position of each token, then its temporal, height and width ones. The trailing zeros of the grid
+            # and the pixels are the padding between ranks.
+            mrope_position_ids = inputs["mrope_position_ids"][mask_bool].T.unsqueeze(1)
+            position_ids = torch.cat([position_ids.unsqueeze(0), mrope_position_ids])
+            image_grid_thw = inputs["image_grid_thw"][0]
+            image_grid_thw = image_grid_thw[image_grid_thw[:, 0] > 0]
+            if len(image_grid_thw):
+                image_kwargs = {
+                    "pixel_values": inputs["pixel_values"][0][: image_grid_thw.prod(-1).sum()],
+                    "image_grid_thw": image_grid_thw,
+                }
 
         forward_start = time.time()
         # MoE models: request router logits so the forward returns the load-balancing loss
@@ -3803,6 +4023,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
             score_ids=sampler_ids,
             fused_lm_head=True,
             **router_kwargs,
+            **image_kwargs,
             **unpad_tree(inputs),
         )
         log_probs = outputs.log_probs.flatten()[token_index]
